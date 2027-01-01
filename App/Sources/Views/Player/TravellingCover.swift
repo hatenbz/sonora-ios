@@ -17,15 +17,15 @@ final class CoverView: UIView {
     private var width: CGFloat = 1
     /// How far the player's top edge goes on its way down.
     private var travel: CGFloat = 1
-    /// Whether the open player shows the covers, which only then may their frames move.
-    private var inSight = false
 
     private(set) lazy var turn: SongTurn = SongTurn(
         .slide, motion: shell.motion, player: player, width: { [weak self] in self?.width ?? 1 },
-        seen: { [weak self] in self?.turns ?? false }, draw: { [weak self] in self?.show(fading: $0) })
+        seen: { [weak self] in self?.atRest ?? false }, draw: { [weak self] in self?.show(fading: $0) })
 
-    /// Whether the covers turn, which they do nowhere but in the middle of the open player.
-    private var turns: Bool {
+    /// Whether the open player has come to rest in the middle with its cover in sight, which is
+    /// when the covers turn and the playing one's frames may move. Read from the stage's numbers,
+    /// as the turn reads them, so that no notice of a journey's end is waited for.
+    private var atRest: Bool {
         let motion = shell.motion
         return motion.now(.open) > 0.98 && motion.goal(.open) == 1 && motion.now(.corner) < 0.02
             && motion.goal(.corner) == 0 && window != nil
@@ -73,24 +73,30 @@ final class CoverView: UIView {
         }
     }
 
-    /// Tells the covers whether the open player shows them. Only in sight does the playing cover move;
-    /// the neighbours that turn in beside it and the cover in the closed bar keep their still.
-    func shows(_ on: Bool) {
-        guard inSight != on else { return }
-        inSight = on
+    /// Brings the playing cover in line with where the player stands now. Its frames play only while
+    /// the player has come to rest in the middle with this song on it; the neighbours that turn in
+    /// beside it and the cover in the closed bar keep their still. The stage calls this whenever it
+    /// is placed or shown, so a cover that comes to rest late is still told.
+    func refresh() {
         show(fading: false)
     }
 
     private func show(fading: Bool) {
         let track = turn.middle
         let playing = Track.same(track, player.track)
-        let moving = inSight && playing && window != nil
+        let moving = atRest && playing
         // Nobody sees it change while the bar shows covers of its own.
         middle.show(
             track, of: player, image: playing ? player.artwork : nil, fading: fading && !isHidden,
             replacing: true, playing: moving)
         before.show(turn.hand?.before, of: player)
         after.show(turn.hand?.after, of: player)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // A cover that only now has a window can begin.
+        if window != nil { refresh() }
     }
 
     @objc private func tapped() {

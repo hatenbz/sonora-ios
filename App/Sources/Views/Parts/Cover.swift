@@ -77,28 +77,54 @@ private struct MovingCover: UIViewRepresentable {
 
     func makeCoordinator() -> CoverFilm { CoverFilm() }
 
-    func makeUIView(context: Context) -> UIImageView {
-        let view = UIImageView()
-        view.contentMode = .scaleAspectFill
-        view.clipsToBounds = true
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = false
+    func makeUIView(context: Context) -> FilmBox {
+        let view = FilmBox()
         let film = context.coordinator
-        film.picture = view
+        film.picture = view.picture
         film.onChange = { [weak view] moving in
             // Once the frames stop, the still underneath shows again.
-            if !moving, view?.image != nil { view?.image = nil }
+            if !moving, view?.picture.image != nil { view?.picture.image = nil }
         }
         film.play(address, visible: true)
         return view
     }
 
-    func updateUIView(_: UIImageView, context: Context) {
+    func updateUIView(_: FilmBox, context: Context) {
         context.coordinator.play(address, visible: true)
     }
 
-    static func dismantleUIView(_: UIImageView, coordinator: CoverFilm) {
+    static func dismantleUIView(_: FilmBox, coordinator: CoverFilm) {
         coordinator.play(nil, visible: false)
+    }
+}
+
+/// Holds the picture the frames are drawn on inside whatever square the cover gives it. A bare
+/// picture view would be sized by the picture itself, which for a cover is as many points wide as
+/// the file has pixels, and the square would show its middle only.
+private final class FilmBox: UIView {
+    let picture = UIImageView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        picture.contentMode = .scaleAspectFill
+        picture.clipsToBounds = true
+        picture.backgroundColor = .clear
+        picture.isUserInteractionEnabled = false
+        addSubview(picture)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: CGSize { CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric) }
+
+    override func sizeThatFits(_ size: CGSize) -> CGSize { size }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        picture.frame = bounds
     }
 }
 

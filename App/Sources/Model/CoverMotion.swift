@@ -60,6 +60,18 @@ enum CoverMotion {
         return min(width, height) > 0 && max(width, height) <= widest
     }
 
+    /// `image` cut to its middle square, which is the shape the lock screen's animated artwork asks
+    /// for. A picture that is square already comes back as it is.
+    static func squared(_ image: UIImage) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        let (width, height) = (cg.width, cg.height)
+        guard width != height else { return image }
+        let side = min(width, height)
+        let middle = CGRect(x: (width - side) / 2, y: (height - side) / 2, width: side, height: side)
+        guard let cut = cg.cropping(to: middle) else { return image }
+        return UIImage(cgImage: cut, scale: image.scale, orientation: image.imageOrientation)
+    }
+
     /// Whether the system lets a cover move now: the app is in front, the listener has not asked
     /// for less motion, animated images may play by themselves and the phone is not saving power.
     @MainActor
@@ -105,14 +117,33 @@ final class CoverFilm {
     private var read: (address: String, film: Data?)?
     /// The bytes on their way for `wanted`.
     private var fetching: Task<Void, Never>?
+    /// Counts the asks for bytes. The answer to an older ask is dropped even when it arrives late,
+    /// since the core cannot stop a picture it has begun.
+    private var ask = 0
+    /// How many times the bytes of `wanted` did not come, and when they may be asked for again.
+    private var misses = 0
+    private var retryAt: Date?
     /// Goes up whenever a run of frames begins or is given up, so that the block of an older run
     /// does nothing.
     private var run = 0
     /// Whether the block of a run is still being called.
     private var running = false
+    /// How many runs in a row have begun without a frame ever coming up.
+    private var stalled = 0
     /// The frame shown last, from which a run picks up when the cover comes back into sight.
     private var reached = 0
+    /// Waits to try again, after bytes that did not come or a run that did not begin.
+    private var again: Task<Void, Never>?
+    /// Lets go of a run whose block never came.
+    private var watchdog: Task<Void, Never>?
     private var watches: [NSObjectProtocol] = []
+
+    /// How long the first frame of a run may take to come before the run is given up and begun again.
+    private static let patience = Duration.milliseconds(600)
+    /// How many runs in a row may begin without a frame before the still is left to stand.
+    private static let tries = 3
+    /// How long the bytes are waited for, when they did not come, before they are asked for again.
+    private static let waits: [TimeInterval] = [2, 4, 8, 16, 30]
 
     init() {
         watches = CoverMotion.notices.map { name in
@@ -123,7 +154,9 @@ final class CoverFilm {
     }
 
     deinit {
-        for watch in watches { NotificationCenter.default.removeObserver(watch) }
+        for notice in watches { NotificationCenter.default.removeObserver(notice) }
+        watchdog?.cancel()
+        again?.cancel()
     }
 
     /// Asks for the cover at `address` to play while `visible`, or to keep still. `address` is the
@@ -132,10 +165,17 @@ final class CoverFilm {
         if address != wanted {
             wanted = address
             stop()
-            fetching?.cancel()
+            // The bytes on their way for the last cover still arrive for whoever else waits for
+            // them, but their answer is not wanted here any more.
+            ask += 1
             fetching = nil
             read = nil
             reached = 0
+            misses = 0
+            retryAt = nil
+            stalled = 0
+            again?.cancel()
+            again = nil
         }
         self.visible = visible
         refresh()
@@ -160,22 +200,46 @@ final class CoverFilm {
     }
 
     /// Reads the bytes of `address` and keeps what they hold. A cover asked for again while its
-    /// bytes are on their way is not asked for twice.
+    /// bytes are on their way is not asked for twice, and one whose bytes did not come is asked for
+    /// again a little later, so that a cover that came with a moment's trouble is not a still forever.
     private func fetch(_ address: String) {
         guard fetching == nil, read?.address != address else { return }
+        if let retryAt, retryAt > Date() {
+            if again == nil {
+                let wait = retryAt.timeIntervalSinceNow
+                again = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(wait))
+                    guard !Task.isCancelled, let self else { return }
+                    self.again = nil
+                    self.refresh()
+                }
+            }
+            return
+        }
+        ask += 1
+        let token = ask
         fetching = Task { [weak self] in
             let bytes = await ImageStore.shared.bytes(for: address)
-            guard !Task.isCancelled, let self else { return }
+            guard let self, self.ask == token else { return }
             self.fetching = nil
             guard self.wanted == address else { return }
-            self.read = (address, bytes.flatMap { CoverMotion.moves($0) ? $0 : nil })
+            guard let bytes else {
+                self.misses += 1
+                let wait = Self.waits[min(self.misses - 1, Self.waits.count - 1)]
+                self.retryAt = Date(timeIntervalSinceNow: wait)
+                self.refresh()
+                return
+            }
+            self.read = (address, CoverMotion.moves(bytes) ? bytes : nil)
             self.refresh()
         }
     }
 
     /// Begins a run of frames from the last one shown, or lets the run that is playing go on.
     private func begin(_ film: Data) {
-        guard !running, let picture else { return }
+        guard !running, picture != nil else { return }
+        again?.cancel()
+        again = nil
         run += 1
         let run = run
         running = true
@@ -185,10 +249,18 @@ final class CoverFilm {
         ]
         let status = CGAnimateImageDataWithBlock(film as CFData, options as CFDictionary) { [weak self] index, frame, stop in
             MainActor.assumeIsolated {
-                guard let self, self.live(run) else {
+                guard let self, self.run == run, self.running else {
                     stop.pointee = true
                     return
                 }
+                guard self.visible, CoverMotion.allowed, let picture = self.picture else {
+                    // The cover may not move any more, though nothing has said so yet. The run is
+                    // let go here rather than left as one that is always being called.
+                    stop.pointee = true
+                    self.stop()
+                    return
+                }
+                self.stalled = 0
                 self.reached = index
                 picture.image = UIImage(cgImage: frame)
                 guard !self.moving else { return }
@@ -196,14 +268,37 @@ final class CoverFilm {
                 self.onChange?(true)
             }
         }
-        guard status != 0 else { return }
-        running = false
-        stop()
+        guard status == 0 else {
+            running = false
+            NSLog("Sonora: the frames of %@ did not begin (%d)", wanted ?? "", status)
+            stalled += 1
+            if stalled < Self.tries { againSoon() }
+            return
+        }
+        // A run whose block never comes is given up and begun again, a few times at most.
+        watchdog?.cancel()
+        watchdog = Task { [weak self] in
+            try? await Task.sleep(for: Self.patience)
+            guard !Task.isCancelled, let self else { return }
+            self.watchdog = nil
+            guard self.run == run, self.running, !self.moving else { return }
+            self.running = false
+            self.run += 1
+            NSLog("Sonora: no frame came for %@ (%d)", self.wanted ?? "", self.stalled + 1)
+            self.stalled += 1
+            if self.stalled < Self.tries { self.againSoon() }
+        }
     }
 
-    /// Whether a frame of the run that `run` names may still go up.
-    private func live(_ run: Int) -> Bool {
-        self.run == run && running && visible && CoverMotion.allowed && picture != nil
+    /// Lets a run that did not go begin again, once the one before has been let go.
+    private func againSoon() {
+        again?.cancel()
+        again = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.again = nil
+            self.refresh()
+        }
     }
 
     /// Lets the frames go. The block of the run, should it be called again, then stops the animation.
@@ -211,6 +306,10 @@ final class CoverFilm {
         guard running || moving else { return }
         run += 1
         running = false
+        watchdog?.cancel()
+        watchdog = nil
+        again?.cancel()
+        again = nil
         if moving {
             moving = false
             onChange?(false)

@@ -906,6 +906,8 @@ final class StageView: UIView, StageDrawer {
     private static func boxed(_ path: CGPath) -> NSObject { unsafeBitCast(path, to: NSObject.self) }
 
     func place(_ numbers: StageNumbers) {
+        // Wherever the stage comes to rest, the playing cover is told whether it may move now.
+        cover.refresh()
         if yields([numbers], from: 0, rate: 1) { return }
         settled = numbers
         fitNames()
@@ -1136,7 +1138,7 @@ final class StageView: UIView, StageDrawer {
             stand(covering ? mode : nil)
         }
         // Only the open player's own cover moves, and only once it has come to rest in the middle.
-        cover.shows(covering && !travelling && mode == .cover)
+        cover.refresh()
         let (place, apart) = (CGFloat(resident.rawValue), CGFloat(tab == .search ? 1 : 0))
         if still {
             shell.motion.set(.lens, to: place)
