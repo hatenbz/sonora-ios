@@ -11,6 +11,9 @@ struct Cover: View {
     var radius: CGFloat = Radius.thumb
     var icon = "music"
     var round = false
+    /// Whether the cover may move where its account is Subsonic's and the original behind the sized
+    /// copy has frames. A still otherwise.
+    var moves = false
 
     /// What was loaded and for which address, so a view that is given another cover never shows
     /// the last one under the new name.
@@ -41,6 +44,12 @@ struct Cover: View {
                     }
                 }
             }
+            .overlay {
+                // The frames of the original play over the still where it has more than one.
+                if let film = moves ? CoverMotion.original(address) : nil {
+                    MovingCover(address: film).allowsHitTesting(false)
+                }
+            }
             .clipShape(round ? AnyShape(Circle()) : AnyShape(.smooth(radius)))
             .outlined(radius: radius, round: round)
             .onReceive(NotificationCenter.default.publisher(for: ImageStore.hopeful).receive(on: RunLoop.main)) { _ in
@@ -58,6 +67,38 @@ struct Cover: View {
                 withAnimation(.easeOut(duration: 0.25)) { loaded = (address, image) }
             }
             .accessibilityHidden(true)
+    }
+}
+
+/// Plays the original behind a Subsonic cover over the still a `Cover` shows, where the original
+/// moves. A cover that does not move leaves the view empty, so the still shows through untouched.
+private struct MovingCover: UIViewRepresentable {
+    let address: String
+
+    func makeCoordinator() -> CoverFilm { CoverFilm() }
+
+    func makeUIView(context: Context) -> UIImageView {
+        let view = UIImageView()
+        view.contentMode = .scaleAspectFill
+        view.clipsToBounds = true
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        let film = context.coordinator
+        film.picture = view
+        film.onChange = { [weak view] moving in
+            // Once the frames stop, the still underneath shows again.
+            if !moving, view?.image != nil { view?.image = nil }
+        }
+        film.play(address, visible: true)
+        return view
+    }
+
+    func updateUIView(_: UIImageView, context: Context) {
+        context.coordinator.play(address, visible: true)
+    }
+
+    static func dismantleUIView(_: UIImageView, coordinator: CoverFilm) {
+        coordinator.play(nil, visible: false)
     }
 }
 

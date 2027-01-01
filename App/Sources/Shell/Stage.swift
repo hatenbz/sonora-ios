@@ -1135,6 +1135,8 @@ final class StageView: UIView, StageDrawer {
             flatten(false)
             stand(covering ? mode : nil)
         }
+        // Only the open player's own cover moves, and only once it has come to rest in the middle.
+        cover.shows(covering && !travelling && mode == .cover)
         let (place, apart) = (CGFloat(resident.rawValue), CGFloat(tab == .search ? 1 : 0))
         if still {
             shell.motion.set(.lens, to: place)
