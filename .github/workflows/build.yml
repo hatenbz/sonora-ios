@@ -1,0 +1,51 @@
+name: build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: ipa
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: pick xcode
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: patch ios 27 widget family for xcode 26 sdk
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("App/Widgets/Parts.swift")
+          s = p.read_text()
+          old = "static var tall: [WidgetFamily] { if #available(iOS 27, *) { [.systemExtraLargePortrait] } else { [] } }"
+          new = "static var tall: [WidgetFamily] { [] }"
+          assert old in s
+          p.write_text(s.replace(old, new))
+          PY
+
+      - name: build
+        run: scripts/build --device --release
+
+      - name: pack
+        run: scripts/ipa
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: build/Sonora-*.ipa
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
