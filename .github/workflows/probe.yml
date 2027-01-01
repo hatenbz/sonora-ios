@@ -1,11 +1,11 @@
 name: probe
 on: workflow_dispatch
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo linux ok
-  mac:
-    runs-on: macos-26
+  xcode27:
+    runs-on: xcode-27
     steps:
       - run: xcodebuild -version; ls /Applications | grep -i xcode
+  xcode27large:
+    runs-on: xcode-27-xlarge
+    steps:
+      - run: xcodebuild -version
