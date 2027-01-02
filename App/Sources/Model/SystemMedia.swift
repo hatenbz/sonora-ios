@@ -27,6 +27,9 @@ final class SystemMedia {
     /// The key of the song on the lock screen, so that a picture which arrives for an older song is
     /// not put on the newer one.
     private var showing: String?
+    /// The diagnostic lines told last, so that the same state is not told again.
+    private var mediaTold = ""
+    private var whyTold = ""
 
     /// Hooks the system's transport buttons and interruptions up to `player`.
     func attach(_ player: Player) {
@@ -186,6 +189,10 @@ final class SystemMedia {
             artworkTask?.cancel()
             animated = nil
             showing = nil
+            if mediaTold != "media update none" {
+                mediaTold = "media update none"
+                CoverDiag.note(mediaTold)
+            }
             updateButtons(player)
             releaseSoon()
             return
@@ -206,9 +213,16 @@ final class SystemMedia {
                 if #available(iOS 26.0, *) { info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = moving }
             }
         } else {
-            animated = nil
+            noAnimated("the still for \(CoverDiag.tag(cover)) is not here yet")
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        let art = artwork.map { $0.url == cover ? "same" : "other" } ?? "none"
+        let line =
+            "media update track=\(track.key) cover=\(CoverDiag.tag(cover)) art=\(art) anim=\(animated == nil ? "none" : "set") changed=\(artworkChanged ? 1 : 0) showing=\(showing == track.key ? 1 : 0)"
+        if line != mediaTold {
+            mediaTold = line
+            CoverDiag.note(line)
+        }
 
         let commands = MPRemoteCommandCenter.shared()
         commands.nextTrackCommand.isEnabled = player.playback.hasNext
@@ -272,8 +286,15 @@ final class SystemMedia {
             return
         }
         let key = track.key
+        let tag = CoverDiag.tag(cover)
         artworkTask = Task {
-            guard let image = await ImageStore.shared.image(for: cover), !Task.isCancelled else { return }
+            guard let image = await ImageStore.shared.image(for: cover), !Task.isCancelled else {
+                CoverDiag.note("media artwork \(tag) for \(key) did not come")
+                return
+            }
+            CoverDiag.note(
+                "media artwork \(tag) for \(key) came \(Int(image.size.width))x\(Int(image.size.height)) showing=\(showing == key ? 1 : 0)"
+            )
             artwork = (cover, image)
             // A picture for a song that has gone by is kept but not shown.
             guard showing == key, var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
@@ -289,14 +310,30 @@ final class SystemMedia {
     /// Subsonic one whose cover has an original behind its sized copy. The system asks the artwork
     /// for its preview and its movie only where it displays them, so nothing is fetched here. A
     /// song whose cover has not changed gets the very instance it was given before.
+    private func noAnimated(_ why: String) {
+        animated = nil
+        if why != whyTold {
+            whyTold = why
+            CoverDiag.note("anim none: \(why)")
+        }
+    }
+
     private func animatedArtwork(track: Track, cover: String?, still: UIImage) -> AnyObject? {
-        guard #available(iOS 26.0, *), CoverMotion.isSubsonic(track.provider), let original = CoverMotion.original(cover)
-        else {
-            animated = nil
+        guard #available(iOS 26.0, *) else {
+            noAnimated("this iOS is below 26")
             return nil
         }
+        guard CoverMotion.isSubsonic(track.provider) else {
+            noAnimated("provider \(track.provider) is not Subsonic")
+            return nil
+        }
+        guard let original = CoverMotion.original(cover) else {
+            noAnimated("no original behind \(CoverDiag.tag(cover))")
+            return nil
+        }
+        let supported = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys.map { String(describing: $0) }.sorted()
         guard MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) else {
-            animated = nil
+            noAnimated("1x1 is not among the supported keys [\(supported.joined(separator: " "))]")
             return nil
         }
         // The name is the cover's address without whatever signs the listener in, so a new token
@@ -304,12 +341,27 @@ final class SystemMedia {
         let id = coverKey(address: original)
         if let animated, animated.id == id { return animated.value }
         let preview = CoverMotion.squared(still)
+        let tag = CoverDiag.tag(original)
         let artwork = MPMediaItemAnimatedArtwork(
             artworkID: id,
-            previewImageRequestHandler: { _ in preview },
-            videoAssetFileURLRequestHandler: { _ in await CoverVideo.shared.file(for: original) }
+            previewImageRequestHandler: { _ in
+                CoverDiag.note(
+                    "anim preview asked \(tag) \(Int(preview.size.width))x\(Int(preview.size.height))@\(Int(preview.scale))"
+                )
+                return preview
+            },
+            videoAssetFileURLRequestHandler: { _ in
+                CoverDiag.note("anim video asked \(tag)")
+                let url = await CoverVideo.shared.file(for: original)
+                CoverDiag.note("anim video \(tag) -> \(url?.lastPathComponent ?? "nil")")
+                return url
+            }
         )
         animated = (id, artwork)
+        whyTold = ""
+        CoverDiag.note(
+            "anim made \(tag) preview=\(Int(preview.size.width))x\(Int(preview.size.height))@\(Int(preview.scale)) supported=[\(supported.joined(separator: " "))]"
+        )
         return artwork
     }
 

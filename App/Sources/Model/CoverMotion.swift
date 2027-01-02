@@ -108,6 +108,11 @@ final class CoverFilm {
     /// Whether frames are on the picture now.
     private(set) var moving = false
 
+    /// The film's number among those made this launch, for the diagnostic lines.
+    let id: Int
+    private static var made = 0
+    private var label: String { "film\(id)" }
+
     /// The address of the cover asked for last, and whether it is in sight.
     private var wanted: String?
     private var visible = false
@@ -146,6 +151,8 @@ final class CoverFilm {
     private static let waits: [TimeInterval] = [2, 4, 8, 16, 30]
 
     init() {
+        Self.made += 1
+        id = Self.made
         watches = CoverMotion.notices.map { name in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
@@ -162,6 +169,10 @@ final class CoverFilm {
     /// Asks for the cover at `address` to play while `visible`, or to keep still. `address` is the
     /// original file behind a Subsonic cover; nil lets the picture stand still.
     func play(_ address: String?, visible: Bool) {
+        let fresh = address != wanted
+        CoverDiag.note(
+            "\(label) play \(CoverDiag.tag(address)) vis=\(visible ? 1 : 0) new=\(fresh ? 1 : 0) running=\(running ? 1 : 0) moving=\(moving ? 1 : 0) allowed=\(CoverMotion.allowed ? 1 : 0)"
+        )
         if address != wanted {
             wanted = address
             stop()
@@ -184,10 +195,16 @@ final class CoverFilm {
     /// Starts or stops the frames, to match what is asked and what the system allows.
     private func refresh() {
         guard visible, CoverMotion.allowed, let wanted else {
+            if running || moving {
+                CoverDiag.note(
+                    "\(label) idle \(CoverDiag.tag(self.wanted)) vis=\(visible ? 1 : 0) allowed=\(CoverMotion.allowed ? 1 : 0)"
+                )
+            }
             stop()
             return
         }
         guard let read, read.address == wanted else {
+            CoverDiag.note("\(label) needs the bytes of \(CoverDiag.tag(wanted))")
             stop()
             fetch(wanted)
             return
@@ -195,6 +212,7 @@ final class CoverFilm {
         if let film = read.film {
             begin(film)
         } else {
+            CoverDiag.note("\(label) has a still for \(CoverDiag.tag(wanted))")
             stop()
         }
     }
@@ -218,31 +236,49 @@ final class CoverFilm {
         }
         ask += 1
         let token = ask
+        let name = label
+        let tag = CoverDiag.tag(address)
+        CoverDiag.note("\(name) fetch \(tag) begins")
         fetching = Task { [weak self] in
             let bytes = await ImageStore.shared.bytes(for: address)
-            guard let self, self.ask == token else { return }
+            guard let self, self.ask == token else {
+                CoverDiag.note("\(name) fetch \(tag) stale (bytes=\(bytes?.count ?? -1))")
+                return
+            }
             self.fetching = nil
-            guard self.wanted == address else { return }
+            guard self.wanted == address else {
+                CoverDiag.note("\(name) fetch \(tag) arrived for a cover gone by")
+                return
+            }
             guard let bytes else {
+                CoverDiag.note("\(name) fetch \(tag) got nothing, miss \(self.misses + 1)")
                 self.misses += 1
                 let wait = Self.waits[min(self.misses - 1, Self.waits.count - 1)]
                 self.retryAt = Date(timeIntervalSinceNow: wait)
                 self.refresh()
                 return
             }
-            self.read = (address, CoverMotion.moves(bytes) ? bytes : nil)
+            let moves = CoverMotion.moves(bytes)
+            CoverDiag.note("\(name) fetch \(tag) bytes=\(bytes.count) moves=\(moves ? 1 : 0)")
+            self.read = (address, moves ? bytes : nil)
             self.refresh()
         }
     }
 
     /// Begins a run of frames from the last one shown, or lets the run that is playing go on.
     private func begin(_ film: Data) {
-        guard !running, picture != nil else { return }
+        guard !running, picture != nil else {
+            if !running, picture == nil { CoverDiag.note("\(label) begin skipped: no picture \(CoverDiag.tag(wanted))") }
+            return
+        }
         again?.cancel()
         again = nil
         run += 1
         let run = run
         running = true
+        let name = label
+        let tag = CoverDiag.tag(wanted)
+        CoverDiag.note("\(name) begin run=\(run) \(tag) reached=\(reached) bytes=\(film.count)")
         let options: [CFString: Any] = [
             kCGImageAnimationStartIndex: reached,
             kCGImageAnimationLoopCount: UInt32.max,
@@ -265,11 +301,13 @@ final class CoverFilm {
                 picture.image = UIImage(cgImage: frame)
                 guard !self.moving else { return }
                 self.moving = true
+                CoverDiag.note("\(name) first frame run=\(run) index=\(index) \(frame.width)x\(frame.height)")
                 self.onChange?(true)
             }
         }
         guard status == 0 else {
             running = false
+            CoverDiag.note("\(name) begin run=\(run) \(tag) refused status=\(status) stalled=\(stalled + 1)")
             NSLog("Sonora: the frames of %@ did not begin (%d)", wanted ?? "", status)
             stalled += 1
             if stalled < Self.tries { againSoon() }
@@ -284,6 +322,7 @@ final class CoverFilm {
             guard self.run == run, self.running, !self.moving else { return }
             self.running = false
             self.run += 1
+            CoverDiag.note("\(name) watchdog run=\(run) no frame, stalled=\(self.stalled + 1)")
             NSLog("Sonora: no frame came for %@ (%d)", self.wanted ?? "", self.stalled + 1)
             self.stalled += 1
             if self.stalled < Self.tries { self.againSoon() }
@@ -292,6 +331,7 @@ final class CoverFilm {
 
     /// Lets a run that did not go begin again, once the one before has been let go.
     private func againSoon() {
+        CoverDiag.note("\(label) tries again in 250 ms \(CoverDiag.tag(wanted))")
         again?.cancel()
         again = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
@@ -304,6 +344,7 @@ final class CoverFilm {
     /// Lets the frames go. The block of the run, should it be called again, then stops the animation.
     private func stop() {
         guard running || moving else { return }
+        CoverDiag.note("\(label) stop run=\(run) running=\(running ? 1 : 0) moving=\(moving ? 1 : 0)")
         run += 1
         running = false
         watchdog?.cancel()

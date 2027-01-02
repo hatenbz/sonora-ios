@@ -115,6 +115,7 @@ final class AppModel {
     init() {
         let events = PlayerEvents()
         Storage.prepare()
+        CoverDiag.launch()
         do {
             let core = try Sonora.start(
                 logFile: Storage.caches.appendingPathComponent("core.log").path, dataDir: Storage.support.path,
