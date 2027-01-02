@@ -50,26 +50,46 @@ enum CoverMotion {
     /// Whether the bytes at `data` hold a cover that moves: more than one frame, none larger than a
     /// phone can use. Only the header is read.
     static func moves(_ data: Data) -> Bool {
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithData(data as CFData, options), CGImageSourceGetType(source) != nil,
-            CGImageSourceGetCount(source) > 1,
-            let facts = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
-            let width = facts[kCGImagePropertyPixelWidth] as? Int,
-            let height = facts[kCGImagePropertyPixelHeight] as? Int
-        else { return false }
-        return min(width, height) > 0 && max(width, height) <= widest
+        whyNot(data) == nil
     }
 
-    /// `image` cut to its middle square, which is the shape the lock screen's animated artwork asks
-    /// for. A picture that is square already comes back as it is.
-    static func squared(_ image: UIImage) -> UIImage {
-        guard let cg = image.cgImage else { return image }
-        let (width, height) = (cg.width, cg.height)
-        guard width != height else { return image }
-        let side = min(width, height)
-        let middle = CGRect(x: (width - side) / 2, y: (height - side) / 2, width: side, height: side)
-        guard let cut = cg.cropping(to: middle) else { return image }
-        return UIImage(cgImage: cut, scale: image.scale, orientation: image.imageOrientation)
+    /// Why the bytes at `data` do not hold a cover that moves, in words for the diagnostic lines,
+    /// or nil when they do.
+    static func whyNot(_ data: Data) -> String? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options) else { return "not a picture" }
+        guard let found = CGImageSourceGetType(source) else { return "not a picture" }
+        let type = found as String
+        let frames = CGImageSourceGetCount(source)
+        guard frames > 1 else { return "\(type) with \(frames) frame" }
+        guard let facts = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+            let width = facts[kCGImagePropertyPixelWidth] as? Int,
+            let height = facts[kCGImagePropertyPixelHeight] as? Int
+        else { return "\(type) with \(frames) frames and no size" }
+        guard min(width, height) > 0 else { return "\(type) with an empty frame \(width)x\(height)" }
+        guard max(width, height) <= widest else { return "\(type) \(width)x\(height) is wider than \(widest)" }
+        return nil
+    }
+
+    /// `image` cut to the middle of the shape with `ratio` width over height, which is the shape
+    /// the lock screen's animated artwork asks for. A picture already of that shape comes back as
+    /// it is.
+    static func fitted(_ image: UIImage, ratio: CGFloat) -> UIImage {
+        guard let cg = image.cgImage, ratio > 0 else { return image }
+        let (width, height) = (CGFloat(cg.width), CGFloat(cg.height))
+        guard width > 0, height > 0 else { return image }
+        let has = width / height
+        guard abs(has - ratio) > 0.001 else { return image }
+        var cut = CGRect(x: 0, y: 0, width: width, height: height)
+        if has > ratio {
+            cut.size.width = max(1, (height * ratio).rounded(.down))
+            cut.origin.x = ((width - cut.size.width) / 2).rounded(.down)
+        } else {
+            cut.size.height = max(1, (width / ratio).rounded(.down))
+            cut.origin.y = ((height - cut.size.height) / 2).rounded(.down)
+        }
+        guard let piece = cg.cropping(to: cut) else { return image }
+        return UIImage(cgImage: piece, scale: image.scale, orientation: image.imageOrientation)
     }
 
     /// Whether the system lets a cover move now: the app is in front, the listener has not asked
@@ -258,9 +278,9 @@ final class CoverFilm {
                 self.refresh()
                 return
             }
-            let moves = CoverMotion.moves(bytes)
-            CoverDiag.note("\(name) fetch \(tag) bytes=\(bytes.count) moves=\(moves ? 1 : 0)")
-            self.read = (address, moves ? bytes : nil)
+            let why = CoverMotion.whyNot(bytes)
+            CoverDiag.note("\(name) fetch \(tag) bytes=\(bytes.count) moves=\(why == nil ? 1 : 0) \(why ?? "")")
+            self.read = (address, why == nil ? bytes : nil)
             self.refresh()
         }
     }

@@ -3,17 +3,31 @@ import CryptoKit
 import ImageIO
 import UIKit
 
-/// Turns the animated original behind a Subsonic cover into the short square movie the lock screen
-/// plays, and keeps it. The system asks for a movie only where it shows the artwork, and takes a
-/// local file it can play itself, so the frames the app plays in the player are written once into a
-/// small H.264 file and read from there by every lock screen after.
+/// Turns the animated original behind a Subsonic cover into the short movie the lock screen plays,
+/// and keeps it. The system asks for a movie only where it shows the artwork, and takes a local
+/// file it can play itself, so the frames the app plays in the player are written once into a small
+/// H.264 file and read from there by every lock screen after.
 actor CoverVideo {
     static let shared = CoverVideo()
 
+    /// The shapes the system asks animated artwork in: a square for the 1×1 key, and three units
+    /// wide for every four high for the 3×4 key. Each key takes only artwork of its own shape.
+    enum Shape: String, Sendable {
+        case square = ""
+        case tall = "-34"
+
+        /// How wide and how high the movie is written, in pixels, and the shape the frames are cut
+        /// to. The height is even, as H.264 asks.
+        var width: Int { 720 }
+        var height: Int { self == .square ? 720 : 960 }
+        var ratio: CGFloat { CGFloat(width) / CGFloat(height) }
+        /// What the movie's name ends in, so each shape keeps a file of its own.
+        var suffix: String { rawValue }
+    }
+
     /// How long the movie may be: the system plays a loop of thirty seconds at most.
     private static let longest: TimeInterval = 29
-    /// The widest square the movie is written at, and the most frames it may hold.
-    private static let widest = 720
+    /// The most frames a movie may hold.
     private static let most = 900
     /// The time base of the movie's frames, which holds every delay to a six-hundredth of a second.
     private static let scale: Int32 = 600
@@ -28,21 +42,21 @@ actor CoverVideo {
     /// What is being written now, so two asks for one cover share the work.
     private var writing: [String: Task<URL?, Never>] = [:]
 
-    /// The movie for the original at `address`, or nil when it cannot be shown on the lock screen:
-    /// not a picture, a still, or a file that could not be written.
-    func file(for address: String?) async -> URL? {
+    /// The movie of `shape` for the original at `address`, or nil when it cannot be shown on the
+    /// lock screen: not a picture, a still, or a file that could not be written.
+    func file(for address: String?, shape: Shape = .square) async -> URL? {
         guard let address else { return nil }
-        let name = Self.name(for: address)
+        let name = Self.name(for: address) + shape.suffix
         let tag = CoverDiag.tag(address)
         if let known = made[name] {
-            CoverDiag.note("video \(tag) kept \(known?.lastPathComponent ?? "nil")")
+            CoverDiag.note("video \(tag) \(shape.suffix.isEmpty ? "1x1" : "3x4") kept \(known?.lastPathComponent ?? "nil")")
             return known
         }
         if let running = writing[name] {
-            CoverDiag.note("video \(tag) waits for the one being written")
+            CoverDiag.note("video \(tag) \(shape.suffix.isEmpty ? "1x1" : "3x4") waits for the one being written")
             return await running.value
         }
-        CoverDiag.note("video \(tag) starts")
+        CoverDiag.note("video \(tag) \(shape.suffix.isEmpty ? "1x1" : "3x4") starts")
         let task = Task { () -> URL? in
             guard let folder = Self.folder() else {
                 CoverDiag.note("video \(tag) has no folder")
@@ -57,13 +71,13 @@ actor CoverVideo {
                 CoverDiag.note("video \(tag) got no bytes")
                 return nil
             }
-            guard CoverMotion.moves(data) else {
-                CoverDiag.note("video \(tag) bytes=\(data.count) are a still or too large")
+            if let why = CoverMotion.whyNot(data) {
+                CoverDiag.note("video \(tag) bytes=\(data.count) cannot move: \(why)")
                 return nil
             }
             let began = ProcessInfo.processInfo.systemUptime
             CoverDiag.note("video \(tag) writing bytes=\(data.count)")
-            let written = await Task.detached { await Self.write(data, to: file) }.value
+            let written = await Task.detached { await Self.write(data, to: file, shape: shape) }.value
             let took = ProcessInfo.processInfo.systemUptime - began
             CoverDiag.note("video \(tag) write \(written ? "ok" : "failed") in \(String(format: "%.2f", took))s")
             return written ? file : nil
@@ -93,9 +107,9 @@ actor CoverVideo {
         return folder
     }
 
-    /// Writes the frames of the picture in `data` into a square H.264 movie at `file`. False when
-    /// the file could not be written.
-    private static func write(_ data: Data, to file: URL) async -> Bool {
+    /// Writes the frames of the picture in `data` into an H.264 movie of `shape` at `file`. False
+    /// when the file could not be written.
+    private static func write(_ data: Data, to file: URL, shape: Shape) async -> Bool {
         guard let frames = opened(data), CGImageSourceGetCount(frames) > 1 else { return false }
         let total = CGImageSourceGetCount(frames)
         var plan: [(index: Int, delay: TimeInterval)] = []
@@ -107,12 +121,10 @@ actor CoverVideo {
             length += delay
             if plan.count >= most { break }
         }
-        guard let (width, height) = size(of: frames) else { return false }
-        var side = min(widest, min(width, height))
-        if side % 2 != 0 { side -= 1 }
-        guard side > 0 else { return false }
+        guard let (width, height) = size(of: frames), width > 0, height > 0 else { return false }
+        let (outWidth, outHeight) = (shape.width, shape.height)
         CoverDiag.note(
-            "write plan frames=\(plan.count) of \(total) \(width)x\(height) side=\(side) length=\(String(format: "%.2f", length))s"
+            "write plan frames=\(plan.count) of \(total) \(width)x\(height) out=\(outWidth)x\(outHeight) length=\(String(format: "%.2f", length))s"
         )
 
         let manager = FileManager.default
@@ -120,8 +132,8 @@ actor CoverVideo {
         guard let writer = try? AVAssetWriter(outputURL: file, fileType: .mov) else { return false }
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: side,
-            AVVideoHeightKey: side,
+            AVVideoWidthKey: outWidth,
+            AVVideoHeightKey: outHeight,
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: 1_500_000,
                 AVVideoMaxKeyFrameIntervalKey: 30,
@@ -133,8 +145,8 @@ actor CoverVideo {
             assetWriterInput: input,
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: side,
-                kCVPixelBufferHeightKey as String: side,
+                kCVPixelBufferWidthKey as String: outWidth,
+                kCVPixelBufferHeightKey as String: outHeight,
                 kCVPixelBufferCGImageCompatibilityKey as String: true,
                 kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
             ])
@@ -156,9 +168,9 @@ actor CoverVideo {
         var ticks: Int64 = 0
         for frame in plan {
             guard let image = CGImageSourceCreateImageAtIndex(frames, frame.index, nil),
-                let buffer = pixelBuffer(adaptor.pixelBufferPool, side: side)
+                let buffer = pixelBuffer(adaptor.pixelBufferPool, width: outWidth, height: outHeight)
             else { return gaveUp() }
-            draw(image, into: buffer, side: side)
+            draw(image, into: buffer, width: outWidth, height: outHeight)
             var waited = 0
             while !input.isReadyForMoreMediaData, writer.status == .writing, waited < 400 {
                 Thread.sleep(forTimeInterval: 0.005)
@@ -221,7 +233,7 @@ actor CoverVideo {
     }
 
     /// A buffer of the movie's own shape, from the writer's pool where it has one.
-    private static func pixelBuffer(_ pool: CVPixelBufferPool?, side: Int) -> CVPixelBuffer? {
+    private static func pixelBuffer(_ pool: CVPixelBufferPool?, width: Int, height: Int) -> CVPixelBuffer? {
         var made: CVPixelBuffer?
         if let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &made) == kCVReturnSuccess, let made { return made }
         let attributes: [CFString: Any] = [
@@ -229,29 +241,42 @@ actor CoverVideo {
             kCVPixelBufferCGImageCompatibilityKey: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey: true,
         ]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, side, side, kCVPixelFormatType_32BGRA, attributes as CFDictionary, &made)
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attributes as CFDictionary, &made)
             == kCVReturnSuccess
         else { return nil }
         return made
     }
 
-    /// Draws `image` into `buffer`, cut to its middle square and fitted to `side` pixels on each edge.
-    private static func draw(_ image: CGImage, into buffer: CVPixelBuffer, side: Int) {
+    /// Draws `image` into `buffer`, cut to its middle of the movie's shape and fitted to its width
+    /// and height.
+    private static func draw(_ image: CGImage, into buffer: CVPixelBuffer, width outWidth: Int, height outHeight: Int) {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let base = CVPixelBufferGetBaseAddress(buffer), let space = CGColorSpace(name: CGColorSpace.sRGB),
             let context = CGContext(
-                data: base, width: side, height: side, bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                data: base, width: outWidth, height: outHeight, bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         else { return }
         let (width, height) = (CGFloat(image.width), CGFloat(image.height))
-        let crop = min(width, height)
-        let zoom = CGFloat(side) / crop
+        let target = CGFloat(outWidth) / CGFloat(outHeight)
+        let has = width / height
+        let cutWidth: CGFloat
+        let cutHeight: CGFloat
+        if has > target {
+            cutWidth = height * target
+            cutHeight = height
+        } else {
+            cutWidth = width
+            cutHeight = width / target
+        }
+        let zoom = CGFloat(outWidth) / cutWidth
         context.interpolationQuality = .high
-        context.clear(CGRect(x: 0, y: 0, width: side, height: side))
+        context.clear(CGRect(x: 0, y: 0, width: outWidth, height: outHeight))
         context.draw(
             image,
             in: CGRect(
-                x: -(width - crop) / 2 * zoom, y: -(height - crop) / 2 * zoom, width: width * zoom, height: height * zoom))
+                x: -(width - cutWidth) / 2 * zoom, y: -(height - cutHeight) / 2 * zoom, width: width * zoom,
+                height: height * zoom))
     }
 }

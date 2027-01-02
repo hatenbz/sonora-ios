@@ -209,8 +209,8 @@ final class SystemMedia {
         ]
         if let artwork, artwork.url == cover {
             info[MPMediaItemPropertyArtwork] = Self.item(artwork.image)
-            if let moving = animatedArtwork(track: track, cover: cover, still: artwork.image) {
-                if #available(iOS 26.0, *) { info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = moving }
+            if let moving = animatedArtwork(track: track, original: player.movingOriginal(track), still: artwork.image) {
+                info[moving.key] = moving.value
             }
         } else {
             noAnimated("the still for \(CoverDiag.tag(cover)) is not here yet")
@@ -231,7 +231,7 @@ final class SystemMedia {
 
         if resting { fitPieces() }
         if artworkChanged || artwork?.url != cover {
-            loadArtwork(cover, track: track)
+            loadArtwork(cover, track: track, of: player)
         }
     }
 
@@ -278,7 +278,7 @@ final class SystemMedia {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    private func loadArtwork(_ cover: String?, track: Track) {
+    private func loadArtwork(_ cover: String?, track: Track, of player: Player) {
         artworkTask?.cancel()
         guard let cover else {
             artwork = nil
@@ -299,17 +299,14 @@ final class SystemMedia {
             // A picture for a song that has gone by is kept but not shown.
             guard showing == key, var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
             info[MPMediaItemPropertyArtwork] = Self.item(image)
-            if let moving = animatedArtwork(track: track, cover: cover, still: image) {
-                if #available(iOS 26.0, *) { info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = moving }
+            if let moving = animatedArtwork(track: track, original: player.movingOriginal(track), still: image) {
+                info[moving.key] = moving.value
             }
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         }
     }
 
-    /// The animated artwork for the lock screen, where the system shows one and the song is a
-    /// Subsonic one whose cover has an original behind its sized copy. The system asks the artwork
-    /// for its preview and its movie only where it displays them, so nothing is fetched here. A
-    /// song whose cover has not changed gets the very instance it was given before.
+    /// Lets the animated artwork go and says why there is none, once for each reason.
     private func noAnimated(_ why: String) {
         animated = nil
         if why != whyTold {
@@ -318,7 +315,12 @@ final class SystemMedia {
         }
     }
 
-    private func animatedArtwork(track: Track, cover: String?, still: UIImage) -> AnyObject? {
+    /// The animated artwork for the lock screen, where the system shows one and the song is a
+    /// Subsonic one whose cover has an original behind its sized copy. It is made in the shape of
+    /// whichever key the system supports and comes back with that key. The system asks the artwork
+    /// for its preview and its movie only where it displays them, so nothing is fetched here. A
+    /// song whose cover has not changed gets the very instance it was given before.
+    private func animatedArtwork(track: Track, original: String?, still: UIImage) -> (key: String, value: AnyObject)? {
         guard #available(iOS 26.0, *) else {
             noAnimated("this iOS is below 26")
             return nil
@@ -327,42 +329,54 @@ final class SystemMedia {
             noAnimated("provider \(track.provider) is not Subsonic")
             return nil
         }
-        guard let original = CoverMotion.original(cover) else {
-            noAnimated("no original behind \(CoverDiag.tag(cover))")
+        guard let original else {
+            noAnimated("no original behind \(CoverDiag.tag(track.cover))")
             return nil
         }
-        let supported = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys.map { String(describing: $0) }.sorted()
-        guard MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) else {
-            noAnimated("1x1 is not among the supported keys [\(supported.joined(separator: " "))]")
+        // Each iOS takes the shapes it names, and only artwork of a key's own shape. The 1×1 key
+        // takes a square; the 3×4 key takes a picture three units wide for every four high.
+        let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+        let supported = keys.map { String(describing: $0) }.sorted()
+        let key: String
+        let shape: CoverVideo.Shape
+        if keys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
+            key = MPNowPlayingInfoProperty1x1AnimatedArtwork
+            shape = .square
+        } else if keys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
+            key = MPNowPlayingInfoProperty3x4AnimatedArtwork
+            shape = .tall
+        } else {
+            noAnimated("neither 1x1 nor 3x4 is among the supported keys [\(supported.joined(separator: " "))]")
             return nil
         }
+        let label = shape == .square ? "1x1" : "3x4"
         // The name is the cover's address without whatever signs the listener in, so a new token
-        // does not read as a new cover.
-        let id = coverKey(address: original)
-        if let animated, animated.id == id { return animated.value }
-        let preview = CoverMotion.squared(still)
+        // does not read as a new cover. The shape is part of it, since each key takes its own.
+        let id = coverKey(address: original) + shape.suffix
+        if let animated, animated.id == id { return (key, animated.value) }
+        let preview = CoverMotion.fitted(still, ratio: shape.ratio)
         let tag = CoverDiag.tag(original)
         let artwork = MPMediaItemAnimatedArtwork(
             artworkID: id,
             previewImageRequestHandler: { _ in
                 CoverDiag.note(
-                    "anim preview asked \(tag) \(Int(preview.size.width))x\(Int(preview.size.height))@\(Int(preview.scale))"
+                    "anim preview asked \(label) \(tag) \(Int(preview.size.width))x\(Int(preview.size.height))@\(Int(preview.scale))"
                 )
                 return preview
             },
             videoAssetFileURLRequestHandler: { _ in
-                CoverDiag.note("anim video asked \(tag)")
-                let url = await CoverVideo.shared.file(for: original)
-                CoverDiag.note("anim video \(tag) -> \(url?.lastPathComponent ?? "nil")")
+                CoverDiag.note("anim video asked \(label) \(tag)")
+                let url = await CoverVideo.shared.file(for: original, shape: shape)
+                CoverDiag.note("anim video \(label) \(tag) -> \(url?.lastPathComponent ?? "nil")")
                 return url
             }
         )
         animated = (id, artwork)
         whyTold = ""
         CoverDiag.note(
-            "anim made \(tag) preview=\(Int(preview.size.width))x\(Int(preview.size.height))@\(Int(preview.scale)) supported=[\(supported.joined(separator: " "))]"
+            "anim made \(label) \(tag) preview=\(Int(preview.size.width))x\(Int(preview.size.height))@\(Int(preview.scale)) supported=[\(supported.joined(separator: " "))]"
         )
-        return artwork
+        return (key, artwork)
     }
 
     /// The system asks for the picture on a queue of its own, so nothing here belongs to an actor.
