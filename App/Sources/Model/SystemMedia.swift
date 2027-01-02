@@ -27,6 +27,13 @@ final class SystemMedia {
     /// The key of the song on the lock screen, so that a picture which arrives for an older song is
     /// not put on the newer one.
     private var showing: String?
+    /// What the original behind a cover came to: whether it holds more than one frame. Kept by the
+    /// original's address, since the same original can stand behind several covers, and a cover
+    /// that came to be a still is not read again. An address that is not here has not been
+    /// answered yet.
+    private var moves: [String: Bool] = [:]
+    /// The reading of an original under way, so that a cover is not read twice at once.
+    private var readings: [String: Task<Void, Never>] = [:]
 
     /// Hooks the system's transport buttons and interruptions up to `player`.
     func attach(_ player: Player) {
@@ -202,7 +209,7 @@ final class SystemMedia {
         ]
         if let artwork, artwork.url == cover {
             info[MPMediaItemPropertyArtwork] = Self.item(artwork.image)
-            if let moving = animatedArtwork(track: track, original: player.movingOriginal(track), still: artwork.image) {
+            if let moving = animatedArtwork(player: player, track: track, original: player.movingOriginal(track), still: artwork.image) {
                 info[moving.key] = moving.value
             }
         } else {
@@ -278,7 +285,7 @@ final class SystemMedia {
             // A picture for a song that has gone by is kept but not shown.
             guard showing == key, var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
             info[MPMediaItemPropertyArtwork] = Self.item(image)
-            if let moving = animatedArtwork(track: track, original: player.movingOriginal(track), still: image) {
+            if let moving = animatedArtwork(player: player, track: track, original: player.movingOriginal(track), still: image) {
                 info[moving.key] = moving.value
             }
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -286,12 +293,22 @@ final class SystemMedia {
     }
 
     /// The animated artwork for the lock screen, where the system shows one and the song is a
-    /// Subsonic one whose cover has an original behind its sized copy. It is made in the shape of
+    /// Subsonic one whose cover has an original holding frames. It is made in the shape of
     /// whichever key the system supports and comes back with that key. The system asks the artwork
-    /// for its preview and its movie only where it displays them, so nothing is fetched here. A
-    /// song whose cover has not changed gets the very instance it was given before.
-    private func animatedArtwork(track: Track, original: String?, still: UIImage) -> (key: String, value: AnyObject)? {
+    /// for its preview and its movie only where it displays them. A song whose cover has not
+    /// changed gets the very instance it was given before, and a cover whose original has not been
+    /// read yet gets none and is read behind this.
+    private func animatedArtwork(player: Player, track: Track, original: String?, still: UIImage) -> (key: String, value: AnyObject)? {
         guard #available(iOS 26.0, *), CoverMotion.isSubsonic(track.provider), let original else {
+            animated = nil
+            return nil
+        }
+        // The system shows artwork given under an animated key as moving, so the key goes on only
+        // once the original is known to hold frames. A cover whose original has not been answered
+        // keeps its still here: the reading goes on behind this, and tells the lock screen again
+        // when it comes back with a yes.
+        guard moves[original] == true else {
+            read(original, of: player, key: track.key)
             animated = nil
             return nil
         }
@@ -324,6 +341,24 @@ final class SystemMedia {
         )
         animated = (id, artwork)
         return (key, artwork)
+    }
+
+    /// Reads the original behind a Subsonic cover once, to learn whether it holds frames, and tells
+    /// the lock screen again when the song is still the one on and the answer is a yes. The answer
+    /// is kept by the address, so a cover is read once and a still is not read again; bytes that
+    /// did not come are not kept, so the next telling asks again.
+    private func read(_ original: String, of player: Player, key: String?) {
+        guard readings[original] == nil else { return }
+        readings[original] = Task { [weak self, weak player] in
+            let data = await ImageStore.shared.bytes(for: original)
+            guard let self else { return }
+            self.readings[original] = nil
+            guard let data else { return }
+            let moves = CoverMotion.moves(data)
+            self.moves[original] = moves
+            guard moves, self.showing == key, let player else { return }
+            self.update(player, artworkChanged: false)
+        }
     }
 
     /// The system asks for the picture on a queue of its own, so nothing here belongs to an actor.
