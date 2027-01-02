@@ -379,9 +379,6 @@ final class Player {
         {
             found = original
         }
-        CoverDiag.note(
-            "moving for \(CoverDiag.tag(cover)) own=\(CoverDiag.tag(own)) album=\(CoverDiag.tag(found)) changed=\(found != own && found != nil ? 1 : 0)"
-        )
         guard let found else { return }
         movingOriginals[cover] = found
         // The lock screen and the open player's cover are told again now that the right original

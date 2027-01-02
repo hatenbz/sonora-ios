@@ -81,21 +81,10 @@ final class CoverView: UIView {
         show(fading: false)
     }
 
-    /// The line told last, so that the same state is not told again.
-    private var told = ""
-
     private func show(fading: Bool) {
         let track = turn.middle
         let playing = Track.same(track, player.track)
         let moving = atRest && playing
-        let motion = shell.motion
-        let large = track.flatMap(player.large)
-        let line =
-            "view show open=\(Self.number(motion.now(.open)))/\(Self.number(motion.goal(.open))) corner=\(Self.number(motion.now(.corner)))/\(Self.number(motion.goal(.corner))) win=\(window != nil ? 1 : 0) hidden=\(isHidden ? 1 : 0) rest=\(atRest ? 1 : 0) playing=\(playing ? 1 : 0) track=\(track?.key ?? "-") large=\(CoverDiag.tag(large)) orig=\(CoverDiag.tag(player.movingOriginal(track))) film=\(middle.filmID)"
-        if line != told {
-            told = line
-            CoverDiag.note(line)
-        }
         // Nobody sees it change while the bar shows covers of its own.
         middle.show(
             track, of: player, image: playing ? player.artwork : nil, fading: fading && !isHidden,
@@ -113,8 +102,6 @@ final class CoverView: UIView {
     @objc private func tapped() {
         if shell.mode != .cover { shell.show(shell.mode) }
     }
-
-    private static func number(_ value: CGFloat) -> String { String(format: "%.2f", Double(value)) }
 }
 
 /// One cover, its small picture until the large one is there, or a note for a song without any.
@@ -130,8 +117,6 @@ final class CoverSheet: UIView {
     private var still: UIImage?
     /// The frames of the original behind the still, where that one moves.
     private let film = CoverFilm()
-    /// The film's number, for the diagnostic lines.
-    var filmID: Int { film.id }
 
     init() {
         super.init(frame: .zero)
@@ -193,11 +178,6 @@ final class CoverSheet: UIView {
         draw(still)
         // The frames sit over the still and only when the open player shows them moving.
         let original = replacing ? player.movingOriginal(track) : nil
-        if replacing {
-            CoverDiag.note(
-                "sheet show film=\(film.id) track=\(track?.key ?? "-") large=\(CoverDiag.tag(large)) orig=\(CoverDiag.tag(original)) vis=\(playing && window != nil ? 1 : 0) playing=\(playing ? 1 : 0) win=\(window != nil ? 1 : 0) hidden=\(isHidden ? 1 : 0) still=\(still != nil ? 1 : 0) changes=\(changes ? 1 : 0) moving=\(film.moving ? 1 : 0)"
-            )
-        }
         film.play(original, visible: replacing && playing && window != nil)
         guard address != large || changes else { return }
         address = large

@@ -63,20 +63,10 @@ struct AboutPage: View {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("sonora.log")
         do {
             try model.core.exportLog(path: file.path)
-            appendCovers(to: file)
             log = SharedFile(url: file)
         } catch {
             NSLog("the log is not exported: %@", String(describing: error))
         }
-    }
-
-    /// Adds the lines about the covers that move to the end of the exported log.
-    private func appendCovers(to file: URL) {
-        let covers = CoverDiag.text()
-        guard !covers.isEmpty, let handle = try? FileHandle(forWritingTo: file) else { return }
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: Data("\n--- covers ---\n\(covers)".utf8))
     }
 }
 

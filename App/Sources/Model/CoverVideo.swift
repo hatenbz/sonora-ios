@@ -44,42 +44,17 @@ actor CoverVideo {
 
     /// The movie of `shape` for the original at `address`, or nil when it cannot be shown on the
     /// lock screen: not a picture, a still, or a file that could not be written.
-    func file(for address: String?, shape: Shape = .square) async -> URL? {
+    func file(for address: String?, shape: Shape) async -> URL? {
         guard let address else { return nil }
         let name = Self.name(for: address) + shape.suffix
-        let tag = CoverDiag.tag(address)
-        if let known = made[name] {
-            CoverDiag.note("video \(tag) \(shape.suffix.isEmpty ? "1x1" : "3x4") kept \(known?.lastPathComponent ?? "nil")")
-            return known
-        }
-        if let running = writing[name] {
-            CoverDiag.note("video \(tag) \(shape.suffix.isEmpty ? "1x1" : "3x4") waits for the one being written")
-            return await running.value
-        }
-        CoverDiag.note("video \(tag) \(shape.suffix.isEmpty ? "1x1" : "3x4") starts")
+        if let known = made[name] { return known }
+        if let running = writing[name] { return await running.value }
         let task = Task { () -> URL? in
-            guard let folder = Self.folder() else {
-                CoverDiag.note("video \(tag) has no folder")
-                return nil
-            }
+            guard let folder = Self.folder() else { return nil }
             let file = folder.appendingPathComponent(name + ".mov")
-            if FileManager.default.fileExists(atPath: file.path) {
-                CoverDiag.note("video \(tag) already on disk")
-                return file
-            }
-            guard let data = await ImageStore.shared.bytes(for: address) else {
-                CoverDiag.note("video \(tag) got no bytes")
-                return nil
-            }
-            if let why = CoverMotion.whyNot(data) {
-                CoverDiag.note("video \(tag) bytes=\(data.count) cannot move: \(why)")
-                return nil
-            }
-            let began = ProcessInfo.processInfo.systemUptime
-            CoverDiag.note("video \(tag) writing bytes=\(data.count)")
+            if FileManager.default.fileExists(atPath: file.path) { return file }
+            guard let data = await ImageStore.shared.bytes(for: address), CoverMotion.moves(data) else { return nil }
             let written = await Task.detached { await Self.write(data, to: file, shape: shape) }.value
-            let took = ProcessInfo.processInfo.systemUptime - began
-            CoverDiag.note("video \(tag) write \(written ? "ok" : "failed") in \(String(format: "%.2f", took))s")
             return written ? file : nil
         }
         writing[name] = task
@@ -123,9 +98,6 @@ actor CoverVideo {
         }
         guard let (width, height) = size(of: frames), width > 0, height > 0 else { return false }
         let (outWidth, outHeight) = (shape.width, shape.height)
-        CoverDiag.note(
-            "write plan frames=\(plan.count) of \(total) \(width)x\(height) out=\(outWidth)x\(outHeight) length=\(String(format: "%.2f", length))s"
-        )
 
         let manager = FileManager.default
         try? manager.removeItem(at: file)
@@ -190,9 +162,6 @@ actor CoverVideo {
             writer.finishWriting { continuation.resume(returning: writer.status == .completed) }
         }
         if !finished {
-            CoverDiag.note(
-                "write did not finish status=\(writer.status.rawValue) error=\(String(describing: writer.error))"
-            )
             NSLog("Sonora: a cover movie was not finished: %@", String(describing: writer.error))
             try? manager.removeItem(at: file)
         }
